@@ -15,9 +15,11 @@ Usage:
 import argparse
 import base64
 import datetime
+import getpass
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, cast
 
@@ -47,24 +49,39 @@ DEFAULT_ORG = "Cepro"
 
 def get_env_dir(env: str) -> Path:
     """Get the certificate directory for an environment."""
+    if not _CLIENT_ID_RE.fullmatch(env):
+        raise ValueError(
+            "Environment must contain only letters, digits, hyphens or underscores"
+        )
     return CERTS_BASE_DIR / env
 
 
 def ensure_dir(path: Path) -> None:
     """Ensure directory exists."""
-    path.mkdir(parents=True, exist_ok=True)
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
 
 
-def save_key(key: rsa.RSAPrivateKey, path: Path) -> None:
+def save_key(key: rsa.RSAPrivateKey, path: Path, password: bytes | None = None) -> None:
     """Save private key to file."""
     pem = key.private_bytes(
         encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.TraditionalOpenSSL,
-        encryption_algorithm=serialization.NoEncryption(),
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=(
+            serialization.BestAvailableEncryption(password)
+            if password
+            else serialization.NoEncryption()
+        ),
     )
-    path.write_bytes(pem)
-    # Restrict permissions on private key
-    os.chmod(path, 0o600)
+    # The temporary key is private from creation, including under a permissive umask.
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+            temporary = Path(output.name)
+            output.write(pem)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     print(f"  Saved private key: {path}")
 
 
@@ -78,7 +95,10 @@ def save_cert(cert: x509.Certificate, path: Path) -> None:
 def load_key(path: Path) -> rsa.RSAPrivateKey:
     """Load private key from file."""
     pem = path.read_bytes()
-    key = serialization.load_pem_private_key(pem, password=None)
+    password = None
+    if b"ENCRYPTED PRIVATE KEY" in pem:
+        password = getpass.getpass("CA key password: ").encode()
+    key = serialization.load_pem_private_key(pem, password=password)
     if not isinstance(key, rsa.RSAPrivateKey):
         raise ValueError(f"Expected RSA private key, got {type(key)}")
     return key
@@ -96,18 +116,24 @@ def to_base64(path: Path) -> str:
 
 
 def print_base64_output(
-    key_path: Path, cert_path: Path, prefix: str, ca_path: Path | None = None
+    key_path: Path,
+    cert_path: Path,
+    prefix: str,
+    ca_path: Path | None = None,
+    show_private_key: bool = False,
 ) -> None:
     """Print base64-encoded values for environment files."""
     print("\n" + "=" * 60)
     print("BASE64 ENCODED VALUES (for .env files / LastPass)")
     print("=" * 60 + "\n")
 
-    key_b64 = to_base64(key_path)
     cert_b64 = to_base64(cert_path)
 
-    print(f'{prefix}_KEY="{key_b64}"')
-    print()
+    if show_private_key and prefix != "MEDIATOR_CA":
+        print(f'{prefix}_KEY="{to_base64(key_path)}"')
+        print()
+    else:
+        print(f"Private key kept in {key_path}; it is not included in this output.")
     print(f'{prefix}_CERT="{cert_b64}"')
 
     if ca_path:
@@ -147,8 +173,12 @@ def update_issued_registry(
 # ============================================================================
 
 
-def generate_ca(env: str, validity_days: int = CA_VALIDITY_DAYS) -> None:
+def generate_ca(
+    env: str, validity_days: int = CA_VALIDITY_DAYS, password: bytes | None = None
+) -> None:
     """Generate a CA certificate for the environment."""
+    if validity_days <= 0:
+        raise ValueError("Validity must be positive")
     env_dir = get_env_dir(env)
     ca_dir = env_dir / "ca"
     ensure_dir(ca_dir)
@@ -185,8 +215,7 @@ def generate_ca(env: str, validity_days: int = CA_VALIDITY_DAYS) -> None:
     now = datetime.datetime.now(datetime.UTC)
     builder = x509.CertificateBuilder()
     cert = (
-        builder
-        .subject_name(subject)
+        builder.subject_name(subject)
         .issuer_name(issuer)
         .public_key(private_key.public_key())
         .serial_number(x509.random_serial_number())
@@ -215,14 +244,16 @@ def generate_ca(env: str, validity_days: int = CA_VALIDITY_DAYS) -> None:
             critical=False,
         )
         .add_extension(
-            x509.AuthorityKeyIdentifier.from_issuer_public_key(private_key.public_key()),
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                private_key.public_key()
+            ),
             critical=False,
         )
         .sign(private_key, hashes.SHA256())
     )
 
     # Save files
-    save_key(private_key, key_path)
+    save_key(private_key, key_path, password)
     save_cert(cert, cert_path)
 
     print(f"\nCA created successfully for environment: {env}")
@@ -235,6 +266,7 @@ def generate_server(
     env: str,
     validity_days: int = SERVER_VALIDITY_DAYS,
     extra_sans: list[str] | None = None,
+    show_private_key: bool = False,
 ) -> None:
     """Generate a server certificate for the environment."""
     env_dir = get_env_dir(env)
@@ -253,6 +285,7 @@ def generate_server(
 
     ca_key = load_key(ca_key_path)
     ca_cert = load_cert(ca_cert_path)
+    validate_issuer(ca_key, ca_cert, validity_days)
 
     key_path = server_dir / "server.key"
     cert_path = server_dir / "server.cert"
@@ -277,8 +310,11 @@ def generate_server(
     )
 
     # Build SAN list: always include localhost; extra names can be passed in
-    san_names: list[x509.GeneralName] = [x509.DNSName("localhost")]
-    for san in (extra_sans or []):
+    san_names: list[x509.GeneralName] = [
+        x509.DNSName("localhost"),
+        x509.DNSName("cepro-mediators"),
+    ]
+    for san in extra_sans or []:
         san_names.append(x509.DNSName(san))
 
     now = datetime.datetime.now(datetime.UTC)
@@ -336,7 +372,9 @@ def generate_server(
     print("\nServer certificate created successfully")
     print(f"  Valid until: {cert.not_valid_after_utc.date()}")
 
-    print_base64_output(key_path, cert_path, "MEDIATOR_SERVER", ca_cert_path)
+    print_base64_output(
+        key_path, cert_path, "MEDIATOR_SERVER", ca_cert_path, show_private_key
+    )
 
 
 def generate_client(
@@ -344,6 +382,7 @@ def generate_client(
     client_id: str,
     ou: str | None = None,
     validity_days: int = CLIENT_VALIDITY_DAYS,
+    show_private_key: bool = False,
 ) -> None:
     """Generate a client certificate with embedded identifier."""
     if not _CLIENT_ID_RE.match(client_id):
@@ -367,6 +406,7 @@ def generate_client(
 
     ca_key = load_key(ca_key_path)
     ca_cert = load_cert(ca_cert_path)
+    validate_issuer(ca_key, ca_cert, validity_days)
 
     # client_id is already validated to [a-zA-Z0-9_-], safe to use directly as filename
     key_path = clients_dir / f"{client_id}.key"
@@ -451,7 +491,74 @@ def generate_client(
     print("\nClient certificate created successfully")
     print(f"  Valid until: {cert.not_valid_after_utc.date()}")
 
-    print_base64_output(key_path, cert_path, "MEDIATOR_CLIENT", ca_cert_path)
+    print_base64_output(
+        key_path, cert_path, "MEDIATOR_CLIENT", ca_cert_path, show_private_key
+    )
+
+
+def validate_issuer(key: rsa.RSAPrivateKey, cert: x509.Certificate, days: int) -> None:
+    """Refuse issuance under an invalid, mismatched or soon-expiring CA."""
+    now = datetime.datetime.now(datetime.UTC)
+    if days <= 0 or not cert.not_valid_before_utc <= now < cert.not_valid_after_utc:
+        raise ValueError("Validity must be positive and the CA must currently be valid")
+    if now + datetime.timedelta(days=days) > cert.not_valid_after_utc:
+        raise ValueError("Leaf certificate would outlive its CA")
+    spki = (serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    if key.public_key().public_bytes(*spki) != cert.public_key().public_bytes(*spki):
+        raise ValueError("CA certificate and private key do not match")
+    if not cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca:
+        raise ValueError("Issuer is not a CA")
+    if not cert.extensions.get_extension_for_class(x509.KeyUsage).value.key_cert_sign:
+        raise ValueError("CA is not permitted to sign certificates")
+
+
+def check_expiry(env: str, warn_days: int = 30) -> int:
+    """Check actual certificate files for expiry; nonzero is suitable for monitoring."""
+    if warn_days < 0:
+        raise ValueError("Warning days cannot be negative")
+    paths = sorted(get_env_dir(env).rglob("*.cert"))
+    if not paths:
+        print(f"ERROR: No certificates found for {env}")
+        return 1
+    now = datetime.datetime.now(datetime.UTC)
+    failed = False
+    for path in paths:
+        cert = load_cert(path)
+        healthy = cert.not_valid_before_utc <= now and cert.not_valid_after_utc > (
+            now + datetime.timedelta(days=warn_days)
+        )
+        print(
+            f"{'OK' if healthy else 'WARNING'} {path}: expires {cert.not_valid_after_utc.isoformat()}"
+        )
+        failed |= not healthy
+    return int(failed)
+
+
+def revoke_certificate(env: str, cert_path: str) -> None:
+    """Record a client serial and print the complete denylist for deployment."""
+    env_dir = get_env_dir(env)
+    cert = load_cert(Path(cert_path))
+    cert.verify_directly_issued_by(load_cert(env_dir / "ca/ca.cert"))
+    if cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca:
+        raise ValueError(
+            "CA compromise requires trust-root rotation, not a client denylist"
+        )
+    if (
+        ExtendedKeyUsageOID.CLIENT_AUTH
+        not in cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+    ):
+        raise ValueError("Only client certificates can be revoked with this command")
+    path = env_dir / "revoked.json"
+    serials = set(json.loads(path.read_text())) if path.exists() else set()
+    serials.add(format(cert.serial_number, "x"))
+    path.write_text(json.dumps(sorted(serials), indent=2) + "\n")
+    print(f'MEDIATOR_REVOKED_SERIALS="{",".join(sorted(serials))}"')
+    print(
+        "Apply the complete list to every mediator deployment and restart all servers."
+    )
+    print(
+        "This command only records revocation locally; it does not update running servers."
+    )
 
 
 def list_certs(env: str) -> None:
@@ -547,6 +654,11 @@ Examples:
     init_parser = subparsers.add_parser("init", help="Initialize CA for environment")
     init_parser.add_argument("env", help="Environment name (e.g., prod, qa, local)")
     init_parser.add_argument(
+        "--unencrypted-ca",
+        action="store_true",
+        help="Create an unencrypted CA key (local development only)",
+    )
+    init_parser.add_argument(
         "--days",
         type=int,
         default=CA_VALIDITY_DAYS,
@@ -554,10 +666,13 @@ Examples:
     )
 
     # server command
-    server_parser = subparsers.add_parser(
-        "server", help="Generate server certificate"
-    )
+    server_parser = subparsers.add_parser("server", help="Generate server certificate")
     server_parser.add_argument("env", help="Environment name")
+    server_parser.add_argument(
+        "--show-private-key",
+        action="store_true",
+        help="Include the private key in terminal output (sensitive)",
+    )
     server_parser.add_argument(
         "--days",
         type=int,
@@ -577,6 +692,11 @@ Examples:
         "client", help="Generate client certificate with identifier"
     )
     client_parser.add_argument("env", help="Environment name")
+    client_parser.add_argument(
+        "--show-private-key",
+        action="store_true",
+        help="Include the private key in terminal output (sensitive)",
+    )
     client_parser.add_argument(
         "client_id", help="Client identifier (embedded as CN in certificate)"
     )
@@ -601,6 +721,17 @@ Examples:
     info_parser = subparsers.add_parser("info", help="Display certificate details")
     info_parser.add_argument("cert_file", help="Path to certificate file")
 
+    check_parser = subparsers.add_parser(
+        "check", help="Check certificate expiry for monitoring"
+    )
+    check_parser.add_argument("env")
+    check_parser.add_argument("--warn-days", type=int, default=30)
+    revoke_parser = subparsers.add_parser(
+        "revoke", help="Record a client certificate revocation locally"
+    )
+    revoke_parser.add_argument("env")
+    revoke_parser.add_argument("cert_file")
+
     args = parser.parse_args()
 
     if args.command is None:
@@ -608,15 +739,34 @@ Examples:
         sys.exit(1)
 
     if args.command == "init":
-        generate_ca(args.env, args.days)
+        password = None
+        if not args.unencrypted_ca:
+            password = getpass.getpass("New CA key password: ").encode()
+            if (
+                not password
+                or password != getpass.getpass("Confirm CA key password: ").encode()
+            ):
+                parser.error("CA passwords must be nonempty and match")
+        generate_ca(args.env, args.days, password)
     elif args.command == "server":
-        generate_server(args.env, args.days, extra_sans=args.sans)
+        generate_server(
+            args.env,
+            args.days,
+            extra_sans=args.sans,
+            show_private_key=args.show_private_key,
+        )
     elif args.command == "client":
-        generate_client(args.env, args.client_id, args.ou, args.days)
+        generate_client(
+            args.env, args.client_id, args.ou, args.days, args.show_private_key
+        )
     elif args.command == "list":
         list_certs(args.env)
     elif args.command == "info":
         show_cert_info(args.cert_file)
+    elif args.command == "check":
+        sys.exit(check_expiry(args.env, args.warn_days))
+    elif args.command == "revoke":
+        revoke_certificate(args.env, args.cert_file)
 
 
 if __name__ == "__main__":

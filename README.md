@@ -202,7 +202,13 @@ Generated keys can be found in Lastpass under "Mediator Mutual TLS Certificates"
 
 #### Certificate Management CLI
 
-The `certs` CLI provides commands to generate and manage certificates. Output includes base64-encoded values ready for LastPass / `.env` files.
+The `certs` CLI generates and manages certificates. Public certificate output is
+base64-encoded for environment files. Private keys stay on disk by default;
+`--show-private-key` explicitly includes a server/client key in sensitive terminal
+output. CA keys are never printed. New CA keys prompt for an encryption password;
+issuance prompts for that password when loading the CA. Existing unencrypted CA
+keys remain readable. `certs init local --unencrypted-ca` is available for local
+development.
 
 ```sh
 # Initialize CA for an environment (first step)
@@ -238,6 +244,80 @@ The server extracts the client identity from the peer certificate and uses it fo
 - Authorization (role-based access to gRPC methods)
 
 Certificates are stored in `~/.simt/certs/<env>/`.
+
+#### Transport and staged role enforcement
+
+Both endpoints require complete mTLS credentials by default. Missing, partial,
+empty, malformed, expired or not-yet-valid certificate configuration fails before
+opening a channel/listener. Startup warns when a certificate expires within 30
+days. For plaintext local development, explicitly set
+`MEDIATOR_ALLOW_INSECURE=true` on both endpoints and remove all certificate
+variables there. Partial credentials still fail, even with this opt-in. Never set
+this flag in a deployed environment.
+
+The Fly and Docker adapters also default to `use_cert_auth=True` and pass role
+mode/revocations to new mediators. Docker now honours that argument instead of
+forcing plaintext. An explicit `use_cert_auth=False` requires the same local
+plaintext opt-in and no server credentials in the spawning process.
+
+`MEDIATOR_AUTHORIZATION_MODE=enforce` is the default and is proposed in the MGF
+Fly configuration. It makes partner clients read-only and rejects unrecognised
+roles. For a phased rollout, explicitly select `audit`: every caller must still
+authenticate with mTLS, and revoked/expired client certificates are still rejected,
+but role violations are allowed and logged as `role permission would be denied`.
+Streaming methods remain blocked in both modes.
+
+The old `DISABLE_CERT_AUTH=true` bypass now prevents startup. Remove it from the
+deployment configuration and from any overriding deployment secrets. Before
+enforcement, inventory every caller, provision unique CNs and correct OUs, then
+use audit logs to identify legitimate operations needing permission changes.
+Choose audit explicitly for the first deployment if that inventory is incomplete;
+switch to enforce once unexpected violations are resolved. Roll back to audit if
+needed, while retaining mTLS and certificate revocation. This change does not
+deploy itself or change any running machine.
+
+Server certificates include the existing logical service name `cepro-mediators`,
+which the client verifies, plus any endpoint SANs supplied via `--san`. This
+retains compatibility with existing clients. Clients sharing a CA trust that
+logical service identity; this is not individual-machine pinning. Permissions
+apply to RPC methods across the mediator's meter registry; they do not implement
+per-partner meter ownership restrictions.
+
+#### Expiry monitoring, renewal and client revocation
+
+```sh
+# Run daily under your monitoring/cron service; alert on a nonzero exit.
+certs check mgf --warn-days 30
+
+# Record a compromised client's serial locally and print the complete denylist.
+certs revoke mgf ~/.simt/certs/mgf/clients/axle.cert
+```
+
+The expiry command reads the actual certificate files, including the CA and
+server, rather than trusting the issuance registry. Exit status 1 means a
+certificate is expired, not yet valid, within the warning window, or no certificates
+exist. Monitoring must run where the current issuance directory is available;
+this does not inspect deployed secrets or automatically send alerts.
+
+`revoke` verifies the client belongs to the environment's CA, records its serial
+in `revoked.json`, and prints `MEDIATOR_REVOKED_SERIALS` as comma-separated hex
+serials. Apply that **complete** list to every mediator deployment and restart all
+server machines. The server validates the list at startup and checks it on every
+RPC, even on existing TLS channels. Audit mode cannot bypass it. Local recording
+alone does not revoke access on running servers. This is application-level client
+revocation, not CRL/OCSP; server or CA compromise requires replacing certificates
+and updating trust on all clients.
+
+Renewal remains an operator action: retain the old public certificate/serial,
+generate replacement keys and certificates under the existing CA, distribute each
+client's own credentials securely, and restart clients/servers to reload them.
+The existing server/client generation commands replace the corresponding files,
+so retain any old public certificate needed for subsequent revocation first.
+Verify a read and, for internal callers, an authorised write before retiring old
+credentials. Revoke compromised old client certificates even after replacements
+are issued; reissuing a CN alone does not invalidate the old certificate. A CA
+rotation needs a coordinated trust-bundle rollout; do not run `certs init` as a
+routine leaf renewal. Leaf issuance refuses lifetimes extending beyond the CA.
 
 #### Manual Certificate Generation (Legacy)
 

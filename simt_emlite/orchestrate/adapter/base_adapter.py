@@ -3,6 +3,7 @@ from abc import ABC, abstractmethod
 from typing import Dict, List
 
 from simt_emlite.orchestrate.adapter.container import Container, ContainerState
+from simt_emlite.mediator.grpc.security import authorization_settings, tls_material
 
 
 class BaseAdapter(ABC):
@@ -34,7 +35,7 @@ class BaseAdapter(ABC):
         port: int | None = None,
         additional_internal_port: int | None = None,
         skip_confirm=False,
-        use_cert_auth=False,
+        use_cert_auth=True,
     ) -> str:
         pass
 
@@ -69,9 +70,21 @@ class BaseAdapter(ABC):
             env_vars.update(socks_dict)
 
         if use_cert_auth:
+            tls_material("SERVER")
             certs_dict: Dict = self._certificates_dict()
             if certs_dict is not None:
                 env_vars.update(certs_dict)
+            mode, revoked = authorization_settings()
+            env_vars["MEDIATOR_AUTHORIZATION_MODE"] = mode
+            env_vars["MEDIATOR_REVOKED_SERIALS"] = ",".join(
+                format(s, "x") for s in sorted(revoked)
+            )
+        else:
+            if tls_material("SERVER") is not None:
+                raise ValueError(
+                    "Plaintext orchestration requires removing server credentials"
+                )
+            env_vars["MEDIATOR_ALLOW_INSECURE"] = "true"
 
         return env_vars
 
@@ -105,11 +118,7 @@ class BaseAdapter(ABC):
         MEDIATOR_SERVER_KEY = os.environ.get("MEDIATOR_SERVER_KEY")
         MEDIATOR_CA_CERT = os.environ.get("MEDIATOR_CA_CERT")
 
-        have_certs = (
-            MEDIATOR_SERVER_CERT is not None
-            and MEDIATOR_SERVER_KEY is not None
-            and MEDIATOR_CA_CERT is not None
-        )
+        have_certs = MEDIATOR_SERVER_CERT and MEDIATOR_SERVER_KEY and MEDIATOR_CA_CERT
 
         if not have_certs:
             raise Exception(

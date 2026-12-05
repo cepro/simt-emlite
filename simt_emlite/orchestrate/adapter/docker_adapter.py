@@ -81,14 +81,14 @@ class DockerAdapter(BaseAdapter):
         port: int | None = None,
         additional_internal_port: int | None = None,
         skip_confirm=False,
-        use_cert_auth=False,
+        use_cert_auth=True,
     ) -> str:
         mediator_name = f"mediator-{serial}"
         container = self.docker_client.containers.run(
             self.image,
             name=mediator_name,
             command=cmd,
-            environment=self._env_vars(ip_address, use_cert_auth=False),
+            environment=self._env_vars(ip_address, use_cert_auth=use_cert_auth),
             network_mode="host",
             restart_policy={"Name": "always"},
             # use ports if switching from host mode to a separate network
