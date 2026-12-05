@@ -6,6 +6,7 @@ authors = [{ name = "Chris Hatch", email = "chris@simtricity.com" }]
 requires-python = ">=3.13,<4.0"
 readme = "README.pypi.md"
 dependencies = [
+    "cryptography (>=46.0.3,<47.0.0)",
     "grpcio (>=1.76.0,<2.0.0)",
     "tenacity==9.1.2",
     "supabase==2.27.1",

@@ -140,7 +140,7 @@ class FlyAdapter(BaseAdapter):
         port: int | None = None,
         additional_internal_port: int | None = None,
         skip_confirm=False,
-        use_cert_auth=False,
+        use_cert_auth=True,
     ) -> str:
         machine_name = f"mediator-{serial}"
         metadata = self._metadata(meter_id, ip_address)

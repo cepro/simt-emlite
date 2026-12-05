@@ -1,6 +1,5 @@
 # mypy: disable-error-code="import-untyped"
 
-import os
 from typing import Any
 
 from emop_frame_protocol.emop_message import EmopMessage
@@ -22,7 +21,7 @@ from .generated.mediator_pb2 import (
     WriteElementRequest,
 )
 from .generated.mediator_pb2_grpc import EmliteMediatorServiceStub, InfoServiceStub
-from .util import decode_b64_secret_to_bytes
+from .security import tls_material
 
 logger = get_logger(__name__, __file__)
 
@@ -40,18 +39,11 @@ class EmliteMediatorGrpcClient:
         self,
         mediator_address: str | None = "0.0.0.0:50051",
     ) -> None:
-        self.client_cert_b64 = os.environ.get("MEDIATOR_CLIENT_CERT")
-        self.client_key_b64 = os.environ.get("MEDIATOR_CLIENT_KEY")
-        self.ca_cert_b64 = os.environ.get("MEDIATOR_CA_CERT")
-
-        self.have_certs = (
-            self.client_cert_b64 is not None
-            and self.client_key_b64 is not None
-            and self.ca_cert_b64 is not None
-        )
+        self._cached_channel: grpc.Channel | None = None
+        self._tls_material = tls_material("CLIENT")
+        self.have_certs = self._tls_material is not None
 
         self.mediator_address = mediator_address or "0.0.0.0:50051"
-        self._cached_channel: grpc.Channel | None = None
 
         global logger
         self.log = logger.bind(mediator_address=self.mediator_address)
@@ -74,6 +66,9 @@ class EmliteMediatorGrpcClient:
                     options=(("grpc.ssl_target_name_override", "cepro-mediators"),),
                 )
             else:
+                self.log.warning(
+                    "plaintext mediator client enabled explicitly for local development"
+                )
                 self._cached_channel = grpc.insecure_channel(self.mediator_address)
         return self._cached_channel
 
@@ -134,8 +129,7 @@ class EmliteMediatorGrpcClient:
                 log_level: str = (
                     "warning"
                     if object_id == ObjectIdEnum.instantaneous_voltage
-                    or object_id
-                    == ObjectIdEnum.three_phase_instantaneous_voltage_l1
+                    or object_id == ObjectIdEnum.three_phase_instantaneous_voltage_l1
                     else "error"
                 )
                 getattr(self.log, log_level)(
@@ -199,9 +193,7 @@ class EmliteMediatorGrpcClient:
                         object_id=obis_name,
                         meter_id=serial,
                     )
-                    raise EmliteEOFError(
-                        "object_id=" + obis_name + ", meter=" + serial
-                    )
+                    raise EmliteEOFError("object_id=" + obis_name + ", meter=" + serial)
                 elif "failed to connect after retries" in details:
                     self.log.warn(e.details(), meter_id=serial)
                     raise EmliteConnectionFailure(
@@ -283,9 +275,8 @@ class EmliteMediatorGrpcClient:
         if not self.have_certs:
             raise Exception("client credentials not provided")
 
-        client_cert = decode_b64_secret_to_bytes(self.client_cert_b64)
-        client_key = decode_b64_secret_to_bytes(self.client_key_b64)
-        ca_cert = decode_b64_secret_to_bytes(self.ca_cert_b64)
+        assert self._tls_material is not None
+        client_cert, client_key, ca_cert = self._tls_material
 
         return grpc.ssl_channel_credentials(
             root_certificates=ca_cert,

@@ -7,8 +7,9 @@ This module provides:
 """
 
 import grpc
-from typing import Callable, Any, Mapping
+from typing import Callable, Any, cast
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 
@@ -23,6 +24,7 @@ class ClientIdentity:
 
     client_id: str  # CN from certificate (e.g., "company-xyz-api")
     role: str | None  # OU from certificate (e.g., "partner", "internal")
+    certificate: x509.Certificate
 
 
 def extract_client_identity(context: grpc.ServicerContext) -> ClientIdentity | None:
@@ -57,36 +59,17 @@ def extract_client_identity(context: grpc.ServicerContext) -> ClientIdentity | N
 
     # Extract Organizational Unit (role) from subject
     # gRPC auth_context provides the full x509_pem_cert which we can parse
-    role = _extract_ou_from_auth_context(auth_context)
-
-    return ClientIdentity(client_id=client_id_str, role=role)
-
-
-def _extract_ou_from_auth_context(auth_context: Mapping[str, Any]) -> str | None:
-    """
-    Extract Organizational Unit (OU) from the certificate.
-
-    The auth_context contains 'x509_pem_cert' which we can parse to get OU.
-    """
     try:
-        pem_cert_list = auth_context.get("x509_pem_cert")
-        if not pem_cert_list:
-            return None
-
-        pem_cert = pem_cert_list[0]
-        if isinstance(pem_cert, bytes):
-            pem_cert = pem_cert.decode("utf-8")
-
-        cert = x509.load_pem_x509_certificate(pem_cert.encode("utf-8"))
-        ou_attrs = cert.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
-        if ou_attrs:
-            ou_value = ou_attrs[0].value
-            return str(ou_value) if ou_value is not None else None
-
-    except Exception as e:
-        logger.warning("failed to extract OU from certificate", error=str(e))
-
-    return None
+        # grpc stubs mistype auth_context values; at runtime each is a list of bytes
+        pem = cast(list[bytes], auth_context["x509_pem_cert"])[0]
+        cert = x509.load_pem_x509_certificate(
+            pem if isinstance(pem, bytes) else pem.encode()
+        )
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+    ou = cert.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
+    role = str(ou[0].value) if ou else None
+    return ClientIdentity(client_id=client_id_str, role=role, certificate=cert)
 
 
 # ============================================================================
@@ -177,6 +160,14 @@ class AuthorizationInterceptor(grpc.ServerInterceptor):
     The client receives a grpc.RpcError with the denial message.
     """
 
+    def __init__(
+        self, mode: str = "enforce", revoked_serials: frozenset[int] = frozenset()
+    ) -> None:
+        if mode not in {"enforce", "audit"}:
+            raise ValueError("Authorization mode must be enforce or audit")
+        self.mode = mode
+        self.revoked_serials = revoked_serials
+
     def intercept_service(
         self, continuation: Callable, handler_call_details: grpc.HandlerCallDetails
     ) -> grpc.RpcMethodHandler | None:
@@ -203,7 +194,9 @@ class AuthorizationInterceptor(grpc.ServerInterceptor):
                 response_serializer=handler.response_serializer,
             )
         # Streaming RPCs are not supported; deny them unconditionally.
-        logger.warning("streaming rpc not supported, method will be blocked", method=method)
+        logger.warning(
+            "streaming rpc not supported, method will be blocked", method=method
+        )
         return grpc.unary_unary_rpc_method_handler(
             self._deny_unsupported(method),
         )
@@ -240,19 +233,37 @@ class AuthorizationInterceptor(grpc.ServerInterceptor):
                 )
                 return None
 
-            # Check authorization
+            # Apply revocation and expiry on every call, including existing TLS channels.
+            cert = identity.certificate
+            now = datetime.now(UTC)
+            if cert.serial_number in self.revoked_serials or not (
+                cert.not_valid_before_utc <= now < cert.not_valid_after_utc
+            ):
+                logger.warning(
+                    "revoked or invalid client certificate rejected",
+                    client_id=identity.client_id,
+                )
+                context.abort(
+                    grpc.StatusCode.UNAUTHENTICATED, "Client certificate rejected."
+                )
+                return None
+
+            # Audit mode retains authentication/revocation while logging role violations.
             if not check_permission(identity, method):
                 logger.warning(
-                    "permission denied",
+                    "role permission denied"
+                    if self.mode == "enforce"
+                    else "role permission would be denied",
                     client_id=identity.client_id,
                     role=identity.role,
                     method=method,
+                    mode=self.mode,
                 )
-                context.abort(
-                    grpc.StatusCode.PERMISSION_DENIED,
-                    "Permission denied.",
-                )
-                return None
+                if self.mode == "enforce":
+                    context.abort(
+                        grpc.StatusCode.PERMISSION_DENIED, "Permission denied."
+                    )
+                    return None
 
             # Log successful auth at debug level
             logger.debug(

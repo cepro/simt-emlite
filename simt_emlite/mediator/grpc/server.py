@@ -13,27 +13,15 @@ from .generated.mediator_pb2_grpc import (
 from .info_service import EmliteInfoServiceServicer
 from .mediator_service import EmliteMediatorServicer
 from .meter_registry import MeterRegistry
-from .util import decode_b64_secret_to_bytes
 from .auth import AuthorizationInterceptor
+from .security import authorization_settings, tls_material
 
 logger = get_logger(__name__, __file__)
 
 LISTEN_PORT = os.environ.get("LISTEN_PORT", "50051")
 MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "30"))
-DISABLE_CERT_AUTH = os.environ.get("DISABLE_CERT_AUTH", "").lower() == "true"
-
-# Auth Certificates and Keys
-server_cert_b64 = os.environ.get("MEDIATOR_SERVER_CERT")
-server_key_b64 = os.environ.get("MEDIATOR_SERVER_KEY")
-ca_cert_b64 = os.environ.get("MEDIATOR_CA_CERT")
 
 esco_code = os.environ.get("ESCO")
-
-use_cert_auth = (
-    server_cert_b64 is not None
-    and server_key_b64 is not None
-    and ca_cert_b64 is not None
-)
 
 
 def shutdown_handler(signal_num, frame):
@@ -42,6 +30,9 @@ def shutdown_handler(signal_num, frame):
 
 
 def serve():
+    # Reject security misconfiguration before contacting the database or listening.
+    material = tls_material("SERVER")
+    mode, revoked_serials = authorization_settings()
     try:
         registry = MeterRegistry(esco_code=esco_code)
         registry.refresh_from_db()
@@ -50,8 +41,12 @@ def serve():
         sys.exit(1)
 
     interceptors: list[grpc.ServerInterceptor] = []
-    if not DISABLE_CERT_AUTH:
-        interceptors.append(AuthorizationInterceptor())
+    if material is not None:
+        interceptors.append(AuthorizationInterceptor(mode, revoked_serials))
+        if mode == "audit":
+            logger.warning(
+                "role authorization is in audit mode; violations will be allowed"
+            )
 
     server = grpc.server(
         futures.ThreadPoolExecutor(max_workers=MAX_WORKERS),
@@ -66,11 +61,9 @@ def serve():
 
     listen_address = f"0.0.0.0:{LISTEN_PORT}"
 
-    if use_cert_auth:
+    if material is not None:
         try:
-            server_cert = decode_b64_secret_to_bytes(server_cert_b64)
-            server_key = decode_b64_secret_to_bytes(server_key_b64)
-            ca_cert = decode_b64_secret_to_bytes(ca_cert_b64)
+            server_cert, server_key, ca_cert = material
 
             server_credentials = grpc.ssl_server_credentials(
                 [(server_key, server_cert)],
@@ -84,6 +77,7 @@ def serve():
             logger.error(f"Failed to setup SSL credentials: {e}")
             sys.exit(1)
     else:
+        logger.warning("plaintext mediator enabled explicitly for local development")
         logger.debug(f"add_insecure_port [{listen_address}]")
         server.add_insecure_port(listen_address)
 
