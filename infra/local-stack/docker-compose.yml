@@ -43,6 +43,8 @@ services:
       - socks_proxy.env
     environment:
       - EMLITE_HOST=100.79.244.150
+      # plaintext for the local stack only; see README "Transport and staged role enforcement"
+      - MEDIATOR_ALLOW_INSECURE=true
     command: simt_emlite.mediator.grpc.server
     labels:
       - "meter_id=02bf733d-15ca-4d82-8943-68424024cd96"
@@ -58,6 +60,8 @@ services:
       - socks_proxy.env
     environment:
       - EMLITE_HOST=100.79.244.156
+      # plaintext for the local stack only; see README "Transport and staged role enforcement"
+      - MEDIATOR_ALLOW_INSECURE=true
     command: simt_emlite.mediator.grpc.server
     labels:
       - "meter_id=91bb8372-4ca4-4465-a9da-2a995493e09b"
@@ -73,6 +77,7 @@ services:
   #     - socks_proxy.env
   #   environment:
   #     - EMLITE_HOST=100.79.244.147
+  #     - MEDIATOR_ALLOW_INSECURE=true
   #   command: simt_emlite.mediator.grpc.server
   #   labels:
   #     - "meter_id=6acd0d97-acca-45a5-869b-6e843c1cc9a9"
