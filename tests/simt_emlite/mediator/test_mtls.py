@@ -23,10 +23,13 @@ from simt_emlite.mediator.grpc.auth import AuthorizationInterceptor
 from simt_emlite.mediator.grpc.client import EmliteMediatorGrpcClient
 from simt_emlite.mediator.grpc.security import authorization_settings, tls_material
 
-READ = "/EmliteMediatorService/readElement"
-WRITE = "/EmliteMediatorService/writeElement"
-RAW = "/EmliteMediatorService/sendRawMessage"
-INFO = "/InfoService/GetInfo"
+from simt_emlite.mediator.grpc.auth import (
+    GET_INFO as INFO,
+    READ_ELEMENT as READ,
+    SEND_RAW_MESSAGE as RAW,
+    WRITE_ELEMENT as WRITE,
+)
+from simt_emlite.mediator.grpc.generated import mediator_pb2
 
 
 class Certificates(unittest.TestCase):
@@ -122,6 +125,19 @@ class Denied(Exception):
 
 
 class TestAuthorization(Certificates):
+    def test_role_table_uses_real_wire_method_paths(self) -> None:
+        from simt_emlite.mediator.grpc.auth import ROLE_PERMISSIONS
+
+        wire = {
+            f"/{service.full_name}/{method.name}"
+            for service in mediator_pb2.DESCRIPTOR.services_by_name.values()
+            for method in service.methods
+        }
+        self.assertEqual(ROLE_PERMISSIONS["internal"], wire)
+        for role, methods in ROLE_PERMISSIONS.items():
+            with self.subTest(role=role):
+                self.assertLessEqual(methods, wire)
+
     def test_role_matrix_and_unknown_methods(self) -> None:
         for cert, method, allowed in [
             (self.internal, WRITE, True),
@@ -390,7 +406,14 @@ class TestRealMutualTLS(Certificates):
             "writeElement": grpc.unary_unary_rpc_method_handler(lambda req, ctx: b"ok"),
         }
         self.server_instance.add_generic_rpc_handlers(
-            [grpc.method_handlers_generic_handler("EmliteMediatorService", handlers)]
+            [
+                grpc.method_handlers_generic_handler(
+                    mediator_pb2.DESCRIPTOR.services_by_name[
+                        "EmliteMediatorService"
+                    ].full_name,
+                    handlers,
+                )
+            ]
         )
         credentials = grpc.ssl_server_credentials(
             [(self.pem_key, self.pem(self.server))],

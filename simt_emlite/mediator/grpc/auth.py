@@ -76,28 +76,22 @@ def extract_client_identity(context: grpc.ServicerContext) -> ClientIdentity | N
 # PERMISSION DEFINITIONS
 # ============================================================================
 
+# Fully qualified gRPC method paths, as sent on the wire (proto package prefix included).
+_PKG = "/simt_emlite.mediator.grpc."
+READ_ELEMENT = f"{_PKG}EmliteMediatorService/readElement"
+WRITE_ELEMENT = f"{_PKG}EmliteMediatorService/writeElement"
+SEND_RAW_MESSAGE = f"{_PKG}EmliteMediatorService/sendRawMessage"
+GET_INFO = f"{_PKG}InfoService/GetInfo"
+GET_METERS = f"{_PKG}InfoService/GetMeters"
+
 # Define which methods each role can access
-# Method names are the full gRPC method path
 ROLE_PERMISSIONS: dict[str, set[str]] = {
-    "internal": {
-        # Internal clients can do everything
-        "/EmliteMediatorService/readElement",
-        "/EmliteMediatorService/writeElement",
-        "/EmliteMediatorService/sendRawMessage",
-        "/InfoService/GetInfo",
-        "/InfoService/GetMeters",
-    },
-    "partner": {
-        # Partners can read from meters and get info
-        "/EmliteMediatorService/readElement",
-        "/InfoService/GetInfo",
-        "/InfoService/GetMeters",
-    },
-    "readonly": {
-        # Read-only access for monitoring
-        "/InfoService/GetInfo",
-        "/InfoService/GetMeters",
-    },
+    # Internal clients can do everything
+    "internal": {READ_ELEMENT, WRITE_ELEMENT, SEND_RAW_MESSAGE, GET_INFO, GET_METERS},
+    # Partners can read from meters and get info
+    "partner": {READ_ELEMENT, GET_INFO, GET_METERS},
+    # Read-only access for monitoring
+    "readonly": {GET_INFO, GET_METERS},
 }
 
 # Override permissions for specific clients (optional)
@@ -106,9 +100,9 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
 CLIENT_PERMISSIONS: dict[str, set[str]] = {
     # Example entries - customize as needed:
     # "company-xyz-api": {
-    #     "/EmliteMediatorService/readElement",
-    #     "/EmliteMediatorService/writeElement",  # Special write permission
-    #     "/InfoService/GetInfo",
+    #     READ_ELEMENT,
+    #     WRITE_ELEMENT,  # Special write permission
+    #     GET_INFO,
     # },
 }
 
@@ -124,7 +118,7 @@ def check_permission(identity: ClientIdentity, method: str) -> bool:
 
     Args:
         identity: The authenticated client identity
-        method: The full gRPC method path (e.g., "/EmliteMediatorService/readElement")
+        method: The full gRPC method path (e.g., READ_ELEMENT)
 
     Returns:
         True if authorized, False otherwise
