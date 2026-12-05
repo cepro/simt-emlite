@@ -18,3 +18,7 @@ tracked and scanned. Use sanitized examples for shared request files.
 
 Hooks are an early warning and can be bypassed. CI and GitHub push protection
 provide independent checks. Keep full-history reports private and redacted.
+
+## Owner-reviewed exceptions (2026-12-05)
+
+The owner confirmed `infra/local-stack/` and `emlite.local.env` are exclusively local and have never been deployed. These exact paths are globally allowlisted. Other environment examples remain scanned.

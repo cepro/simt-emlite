@@ -3,8 +3,8 @@ title = "simt-emlite secret scanning"
 [extend]
 useDefault = true
 
-# Keep real and historical credentials visible. Add only narrowly scoped,
-# reviewed test-fixture exceptions; never ignore entire credential files.
+# Keep real and historical credentials visible outside the explicitly
+# owner-approved local-only environments below.
 
 # Reviewed public client JWT payloads with role=anon. Privileged roles remain scanned.
 [[rules]]
@@ -14,4 +14,13 @@ description = "Known public anonymous client keys (exact payloads only)"
 regexes = [
   '''^[^.]+\.eyAgCiAgICAicm9sZSI6ICJhbm9uIiwKICAgICJpc3MiOiAic3VwYWJhc2UtZGVtbyIsCiAgICAiaWF0IjogMTY0MTc2OTIwMCwKICAgICJleHAiOiAxNzk5NTM1NjAwCn0\.[^.]+$''',
   '''^[^.]+\.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9\.[^.]+$''',
+]
+
+# Owner confirmed 2026-12-05: these are exclusively local environments;
+# their credentials have never been used in a deployed environment.
+[[allowlists]]
+description = "Owner-approved local stack and local Supabase environment"
+paths = [
+  '''^infra/local-stack/''',
+  '''^emlite\.local\.env$''',
 ]
