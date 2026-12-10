@@ -40,7 +40,7 @@ packages = [{ include = "simt_emlite" }]
 exclude = ["tests", "*.env", "simt_emlite/**/*.py"]
 
 [tool.poetry.group.dev.dependencies]
-ruff = "0.14.11"
+ruff = "0.17.6"
 mypy = "1.19.1"
 cython = "3.2.4"
 build = "1.4.0"
@@ -50,6 +50,11 @@ pre-commit = "^4.5.1"
 
 [tool.ruff]
 extend-exclude = ["generated"]
+
+[tool.ruff.lint]
+# Ruff 0.17 expanded its default rule set; keep the pre-0.17 defaults until
+# we decide to adopt the new rules deliberately.
+select = ["E4", "E7", "E9", "F"]
 
 [tool.mypy]
 python_version = "3.13"
