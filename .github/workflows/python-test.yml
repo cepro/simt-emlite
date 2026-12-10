@@ -25,6 +25,9 @@ jobs:
 
       - name: Install poetry
         uses: abatilo/actions-poetry@v3
+        env:
+          # runner image's shared /opt/pipx is group-writable, which pipx now refuses
+          PIPX_HOME: ${{ runner.temp }}/pipx
 
       - name: Setup a local virtual environment (if no poetry.toml file)
         run: |
