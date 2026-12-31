@@ -386,11 +386,23 @@ class EmliteMediatorAPI(object):
         return data
 
     def profile_log_1(
-        self, serial: str, timestamp: datetime.datetime
+        self, serial: str, timestamp: datetime.datetime, is_twin_element: bool = True
     ) -> EmopProfileLog1Response:
         log_rsp = self._profile_log(
             serial, timestamp, EmopData.RecordFormat.profile_log_1
         )
+        if not is_twin_element:
+            # The decoder expects a four-byte header and four 14-byte records.
+            # Single-element meters append four extra bytes to each record.
+            header_size, record_size, record_count = 4, 14, 4
+            stride = record_size + 4
+            end = header_size + record_count * stride
+            if len(log_rsp) < end:
+                raise ValueError("Truncated single-element Profile 1 response")
+            log_rsp = log_rsp[:header_size] + b"".join(
+                log_rsp[offset : offset + record_size]
+                for offset in range(header_size, end, stride)
+            )
         log_decoded: EmopProfileLog1Response = emop_decode_profile_log_1_response(
             log_rsp
         )

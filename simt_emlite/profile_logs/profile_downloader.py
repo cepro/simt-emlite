@@ -242,7 +242,9 @@ class ProfileDownloader:
             # Download profile log for this chunk
             assert self.client is not None
             assert self.serial is not None
-            response = self.client.profile_log_1(self.serial, current_time)
+            response = self.client.profile_log_1(
+                self.serial, current_time, is_twin_element=self.is_twin_element
+            )
             if response and response.records:
                 logger.debug(
                     f"Received {len(response.records)} records for {current_time}",

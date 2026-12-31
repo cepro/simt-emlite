@@ -6,8 +6,57 @@ processes inputs and decodes raw response bytes into typed data.
 """
 
 import datetime
+import struct
 import unittest
 from unittest.mock import MagicMock, patch
+
+
+class TestProfileLog1(unittest.TestCase):
+    """Check record boundaries with the real Profile 1 decoder."""
+
+    @patch("simt_emlite.mediator.api_core.EmliteMediatorGrpcClient")
+    def test_single_element_download(self, mock_client: MagicMock) -> None:
+        from simt_emlite.mediator.api_core import EmliteMediatorAPI
+        from simt_emlite.profile_logs.profile_downloader import ProfileDownloader
+
+        downloader = ProfileDownloader.__new__(ProfileDownloader)
+        downloader.client = EmliteMediatorAPI(mediator_address="test:50051")
+        downloader.date = datetime.date(2000, 1, 1)
+        downloader.name = downloader.serial = "test"
+        downloader.is_twin_element = False
+        payload = bytes(4) + b"".join(
+            struct.pack("<IHII", i * 1800, 0, 100 + i, 0) + bytes(4) for i in range(4)
+        )
+        with patch.object(downloader.client, "_profile_log", return_value=payload):
+            records = downloader.download_profile_log_1_day()
+        self.assertEqual([r.import_a for r in records.values()], [100, 101, 102, 103])
+
+    @patch("simt_emlite.mediator.api_core.EmliteMediatorGrpcClient")
+    def test_profile_log_1_layouts(self, mock_client: MagicMock) -> None:
+        from simt_emlite.mediator.api_core import EmliteMediatorAPI
+
+        client = EmliteMediatorAPI(mediator_address="test:50051")
+        start = datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc)
+        records = [struct.pack("<IHII", i * 1800, 0, 100 + i, 0) for i in range(4)]
+        for twin, padding in ((True, b""), (False, b"\xff" * 4)):
+            with self.subTest(twin=twin):
+                payload = bytes(4) + b"".join(record + padding for record in records)
+                with patch.object(client, "_profile_log", return_value=payload):
+                    if twin:
+                        result = client.profile_log_1("test", start)
+                    else:
+                        result = client.profile_log_1("test", start, is_twin_element=False)
+                self.assertEqual([r.timestamp for r in result.records], [0, 1800, 3600, 5400])
+                self.assertEqual([r.import_a for r in result.records], [100, 101, 102, 103])
+
+    @patch("simt_emlite.mediator.api_core.EmliteMediatorGrpcClient")
+    def test_truncated_single_element_response(self, mock_client: MagicMock) -> None:
+        from simt_emlite.mediator.api_core import EmliteMediatorAPI
+
+        client = EmliteMediatorAPI(mediator_address="test:50051")
+        with patch.object(client, "_profile_log", return_value=bytes(75)):
+            with self.assertRaises(ValueError):
+                client.profile_log_1("test", datetime.datetime.now(), is_twin_element=False)
 
 
 class TestClockTimeRead(unittest.TestCase):
